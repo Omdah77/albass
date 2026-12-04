@@ -1,0 +1,215 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function self(uid) { return signedIn() && request.auth.uid == uid; }
+    function admin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/albasAdmins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/albasAdmins/$(request.auth.uid)).data.enabled == true;
+    }
+    function approved(uid) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/albasSparkViews/$(uid))
+        && get(/databases/$(database)/documents/albasSparkViews/$(uid)).data.status == 'approved';
+    }
+    function validCommand(uid) {
+      let d = request.resource.data;
+      return self(uid)
+        && d.keys().hasAll(['kind','status','payload','baseRev','createdAt','nonce','phone'])
+        && d.keys().hasOnly(['kind','status','payload','baseRev','createdAt','nonce','phone'])
+        && d.status == 'pending'
+        && d.payload is string && d.payload.size() <= 750000
+        && d.baseRev is int && d.baseRev >= 0
+        && d.nonce is string && d.nonce.size() <= 100
+        && d.createdAt == request.time
+        && ((d.kind == 'register' && d.baseRev == 0
+             && !exists(/databases/$(database)/documents/albasSparkViews/$(uid))
+             && d.phone is string && d.phone.matches('05[0-9]{8}')
+             && d.phone != '0550460417'
+             && request.auth.token.email == d.phone + '@albas-bus-system.firebaseapp.com')
+            || (d.kind == 'mutate' && d.phone == '' && approved(uid)));
+    }
+    match /albasAdmins/{uid} {
+      allow get: if self(uid);
+      allow list, create, update, delete: if false;
+    }
+    match /albasSparkPrivate/state {
+      allow read, create, update: if admin();
+      allow delete: if false;
+    }
+    match /albasSparkViews/{uid} {
+      allow get: if self(uid) || admin();
+      allow list, create, update: if admin();
+      allow delete: if false;
+    }
+    match /albasSparkCommands/{uid} {
+      allow get: if self(uid) || admin();
+      allow list: if admin();
+      allow create: if validCommand(uid);
+      allow update: if admin() || (resource.data.status != 'pending' && validCommand(uid));
+      allow delete: if false;
+    }
+    match /albasSparkDetails/{uid} {
+      allow get: if self(uid) && approved(uid);
+      allow create, update: if self(uid) && approved(uid)
+        && get(/databases/$(database)/documents/albasSparkViews/$(uid)).data.role == 'student'
+        && request.resource.data.keys().hasOnly(['payload'])
+        && request.resource.data.payload is string
+        && request.resource.data.payload.size() <= 40000;
+      allow list, delete: if false;
+    }
+    // Read receipts are private to the recipient, with no admin command.
+    match /albasSparkReceipts/{uid} {
+      allow get: if self(uid) && approved(uid);
+      allow create, update: if self(uid) && approved(uid)
+        && request.resource.data.keys().hasAll(['ids'])
+        && request.resource.data.keys().hasOnly(['ids'])
+        && request.resource.data.ids is list
+        && request.resource.data.ids.size() <= 1000;
+      allow list, delete: if false;
+    }
+    // A non-sensitive connection probe (no account or transport data).
+    match /albasConnection/status {
+      allow get: if true;
+      allow list, write: if false;
+    }
+    function student(uid) {
+      return approved(uid) && get(/databases/$(database)/documents/albasSparkViews/$(uid)).data.role == 'student';
+    }
+    function tripAccess(tid) {
+      return get(/databases/$(database)/documents/albasSparkTripAccess/$(tid)).data;
+    }
+    function tripSender(tid) {
+      return admin() || (signedIn() && approved(request.auth.uid)
+        && tripAccess(tid).driver == request.auth.uid);
+    }
+    function tripMember(tid, sid) {
+      return sid in tripAccess(tid).members;
+    }
+    function validSignal(tid) {
+      let d = request.resource.data;
+      return d.keys().hasAll(['date','arrivalNonce','arrivalAt','arrivalReply','boardNonce','boardAt','boardAnswer'])
+        && d.keys().hasOnly(['date','arrivalNonce','arrivalAt','arrivalReply','boardNonce','boardAt','boardAnswer'])
+        && d.date == tripAccess(tid).date
+        && d.arrivalNonce is string && d.arrivalNonce.size() <= 100
+        && d.boardNonce is string && d.boardNonce.size() <= 100
+        && d.arrivalReply in ['', 'coming', 'wait']
+        && d.boardAnswer in ['', 'yes', 'no', 'wait']
+        && (d.arrivalAt == null || d.arrivalAt is timestamp)
+        && (d.boardAt == null || d.boardAt is timestamp);
+    }
+    function newArrival(tid) {
+      let d = request.resource.data;
+      return tripAccess(tid).type == 'back' && d.arrivalNonce != ''
+        && d.arrivalAt == request.time && d.arrivalReply == '';
+    }
+    function newBoard(tid) {
+      let d = request.resource.data;
+      return (admin() || tripAccess(tid).type == 'back')
+        && d.boardNonce != '' && d.boardAt == request.time && d.boardAnswer == '';
+    }
+    function initialSignal(tid) {
+      let d = request.resource.data;
+      return (newArrival(tid) && d.boardNonce == '' && d.boardAt == null && d.boardAnswer == '')
+        || (newBoard(tid) && d.arrivalNonce == '' && d.arrivalAt == null && d.arrivalReply == '');
+    }
+    function senderUpdate(tid) {
+      let d = request.resource.data;
+      let old = resource.data;
+      let diff = d.diff(old).affectedKeys();
+      return (old.date != d.date && initialSignal(tid))
+        || (old.date == d.date && (
+          (diff.hasOnly(['arrivalNonce','arrivalAt','arrivalReply']) && newArrival(tid)
+            && d.arrivalNonce != old.arrivalNonce
+            && (old.arrivalAt == null || request.time >= old.arrivalAt + duration.value(tripAccess(tid).waitMinutes, 'm')))
+          || (diff.hasOnly(['boardNonce','boardAt','boardAnswer']) && newBoard(tid)
+            && old.boardAnswer != 'yes' && d.boardNonce != old.boardNonce)
+        ));
+    }
+    function studentReply(tid) {
+      let d = request.resource.data;
+      let old = resource.data;
+      let diff = d.diff(old).affectedKeys();
+      return old.date == d.date && (
+        (diff.hasOnly(['arrivalReply']) && old.arrivalNonce != '' && old.arrivalAt is timestamp
+          && request.time < old.arrivalAt + duration.value(tripAccess(tid).waitMinutes, 'm')
+          && d.arrivalReply in ['coming','wait'])
+        || (diff.hasOnly(['boardAnswer']) && old.boardNonce != '' && old.boardAnswer == ''
+          && d.boardAnswer in ['yes','no','wait'])
+      );
+    }
+    match /albasSparkTripAccess/{tid} {
+      allow get: if signedIn() && (admin() || resource.data.driver == request.auth.uid || request.auth.uid in resource.data.members);
+      allow list: if admin();
+      allow create, update, delete: if admin();
+      match /signals/{sid} {
+        allow get: if (self(sid) && student(sid)) || tripSender(tid);
+        allow list: if tripSender(tid);
+        allow create: if tripSender(tid) && tripMember(tid,sid) && validSignal(tid) && initialSignal(tid);
+        allow update: if tripMember(tid,sid) && validSignal(tid) && ((tripSender(tid) && senderUpdate(tid)) || (self(sid) && student(sid) && studentReply(tid)));
+        allow delete: if false;
+      }
+    }
+    function validStudentChange() {
+      let d = request.resource.data;
+      return d.keys().hasAll(['week','profile','attendance','pending','updatedAt'])
+        && d.keys().hasOnly(['week','profile','attendance','pending','updatedAt'])
+        && d.week is string && d.week.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+        && d.profile is map && d.profile.keys().hasAll(['college','village','schedule'])
+        && d.profile.keys().hasOnly(['college','village','schedule'])
+        && d.profile.college in ['محلية','طب','غير ذلك']
+        && d.profile.village in ['الجعدية','الهجنبة','الجروف','الأحد']
+        && d.profile.schedule is map && d.profile.schedule.keys().hasOnly(['0','1','2','3','4'])
+        && d.attendance is map && d.attendance.size() <= 5
+        && d.pending == true && d.updatedAt == request.time;
+    }
+    match /albasSparkStudentChanges/{uid} {
+      allow get: if (self(uid) && student(uid)) || admin();
+      allow list: if admin();
+      allow create: if self(uid) && student(uid) && validStudentChange();
+      allow update: if (self(uid) && student(uid) && validStudentChange()) || admin();
+      allow delete: if false;
+    }
+    // Private exam subject names; never exposed to administrator or driver.
+    match /albasSparkExamPrivate/{uid} {
+      allow get: if self(uid) && student(uid);
+      allow create, update: if self(uid) && student(uid)
+        && request.resource.data.keys().hasOnly(['payload'])
+        && request.resource.data.payload is string
+        && request.resource.data.payload.size() <= 40000;
+      allow list, delete: if false;
+    }
+    // V9: independent, append-only account change journal.
+    function validJournal() {
+      let d = request.resource.data;
+      return d.keys().hasAll(['events','errors','pending','updatedAt'])
+        && d.keys().hasOnly(['events','errors','pending','updatedAt'])
+        && d.events is list && d.events.size() >= 1 && d.events.size() <= 200
+        && d.events[d.events.size()-1] is string
+        && d.events[d.events.size()-1].size() <= 120000
+        && d.errors is list && d.errors.size() <= 20
+        && d.pending == true && d.updatedAt == request.time;
+    }
+    match /albasSparkJournal/{uid} {
+      allow get: if self(uid) || admin();
+      allow list: if admin();
+      allow create: if self(uid) && approved(uid) && validJournal()
+        && request.resource.data.events.size() == 1
+        && request.resource.data.errors.size() == 0;
+      allow update: if admin() || (self(uid) && approved(uid) && validJournal()
+        && request.resource.data.errors == resource.data.errors
+        && request.resource.data.events == resource.data.events.concat([
+          request.resource.data.events[request.resource.data.events.size()-1]
+        ]));
+      allow delete: if false;
+    }
+    // FCM tokens and deduplication: server Admin SDK only.
+    match /albasPushDevices/{device} {
+      allow read, write: if false;
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

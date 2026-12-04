@@ -1,0 +1,1 @@
+{"name":"albas-v11-spark","version":"11.0.0","private":true,"scripts":{"build":"node build.cjs"},"engines":{"node":">=20"},"dependencies":{"firebase-admin":"^13.4.0"}}
