@@ -1,1 +1,0 @@
-const fs=require('node:fs');fs.mkdirSync('public',{recursive:true});for(const x of ['index.html','app.js','state-browser.js','firebase-config.js','firebase-messaging-sw.js','manifest.webmanifest','icons'])fs.cpSync(x,'public/'+x,{recursive:true});
